@@ -7,7 +7,7 @@ BIN_DIR = bin
 LOGGEN_SRC = src/loggen.c
 LOGGEN_BIN = $(BIN_DIR)/loggen
 
-ANALIZADOR_SRC = src/analizador.c src/parser.c src/metricas.c
+ANALIZADOR_SRC = src/analizador.c src/parser.c src/metricas.c src/buffer.c
 ANALIZADOR_BIN = $(BIN_DIR)/analizador
 
 .PHONY: all clean run gen analizar
@@ -21,7 +21,7 @@ $(LOGGEN_BIN): $(LOGGEN_SRC)
 	$(CC) $(CFLAGS) $(LOGGEN_SRC) -o $(LOGGEN_BIN)
 
 # Compila el analizador.
-$(ANALIZADOR_BIN): $(ANALIZADOR_SRC) src/parser.h src/metricas.h
+$(ANALIZADOR_BIN): $(ANALIZADOR_SRC) src/parser.h src/metricas.h src/buffer.h
 	mkdir -p $(BIN_DIR)
 	$(CC) $(CFLAGS) -Isrc $(ANALIZADOR_SRC) -o $(ANALIZADOR_BIN)
 

@@ -1,5 +1,5 @@
 Proyecto final SO Log Pulse
-ACTUALMENTE *TURNO 1*
+ACTUALMENTE *TURNO 2*
 El repositorio contiene:
 - Makefile con `all`, `clean`, `run` y `gen`.
 - Generador de registros `loggen.c`, con velocidad configurable mediante `-r` y rotación mediante `--rotar`.

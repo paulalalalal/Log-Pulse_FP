@@ -24,9 +24,21 @@ int parsear_linea(const char *linea, Registro *registro) {
         ip, fecha, metodo, url_completa, protocolo,
         &estado, &bytes, extra, extra, &tiempo);
 
-    if (campos < 8) {
-        return 0;
-    }
+    if (campos < 9) {
+    return 0;
+	}
+
+	if (estado < 100 || estado > 599) {
+    return 0;
+	}
+
+	if (bytes < 0) {
+    return 0;
+	}
+
+	if (campos == 10 && tiempo < 0) {
+    return 0;
+	}
 
     snprintf(registro->ip, sizeof(registro->ip), "%s", ip);
     snprintf(registro->fecha, sizeof(registro->fecha), "%s", fecha);
