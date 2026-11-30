@@ -1,0 +1,44 @@
+
+CC = gcc
+CFLAGS = -std=c11 -Wall -Wextra -pthread
+
+BIN_DIR = bin
+
+LOGGEN_SRC = src/loggen.c
+LOGGEN_BIN = $(BIN_DIR)/loggen
+
+ANALIZADOR_SRC = src/analizador.c src/parser.c src/metricas.c
+ANALIZADOR_BIN = $(BIN_DIR)/analizador
+
+.PHONY: all clean run gen analizar
+
+# Compila los programas.
+all: $(LOGGEN_BIN) $(ANALIZADOR_BIN)
+
+# Compila el generador.
+$(LOGGEN_BIN): $(LOGGEN_SRC)
+	mkdir -p $(BIN_DIR)
+	$(CC) $(CFLAGS) $(LOGGEN_SRC) -o $(LOGGEN_BIN)
+
+# Compila el analizador.
+$(ANALIZADOR_BIN): $(ANALIZADOR_SRC) src/parser.h src/metricas.h
+	mkdir -p $(BIN_DIR)
+	$(CC) $(CFLAGS) -Isrc $(ANALIZADOR_SRC) -o $(ANALIZADOR_BIN)
+
+# Ejecuta el generador.
+run: $(LOGGEN_BIN)
+	./$(LOGGEN_BIN) -r 10 --rotar
+
+# Genera un millón de registros.
+gen: $(LOGGEN_BIN)
+	mkdir -p logs
+	./$(LOGGEN_BIN) -r 0 -n 1000000 logs/prueba.log
+
+# Analiza un archivo de registros.
+analizar: $(ANALIZADOR_BIN)
+	./$(ANALIZADOR_BIN) logs/prueba.log
+
+# Elimina ejecutables y archivos de prueba.
+clean:
+	rm -f $(LOGGEN_BIN) $(ANALIZADOR_BIN) logs/prueba.log logs/access.log*
+
