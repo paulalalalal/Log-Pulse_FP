@@ -49,4 +49,9 @@ void actualizar_metricas(
     const Registro *registro
 );
 
+void combinar_metricas(
+    Metricas *destino,
+    const Metricas *origen
+);
+
 #endif

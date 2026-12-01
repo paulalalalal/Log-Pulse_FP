@@ -11,8 +11,25 @@
 #include "metricas.h"
 #include "buffer.h"
 
+#include <unistd.h>
+#include <signal.h>
+#include <errno.h>
+#include <stdatomic.h>
+
+#include "analizador.h"
+#include "ipc.h"
+
 static BufferCircular buffer;
 static Metricas metricas;
+
+static volatile sig_atomic_t detener_trabajador = 0;
+static atomic_int finalizar_publicador = 0;
+
+static pthread_mutex_t mutex_publicador =
+    PTHREAD_MUTEX_INITIALIZER;
+
+static pthread_cond_t condicion_publicador =
+    PTHREAD_COND_INITIALIZER;
 
 static pthread_mutex_t mutex_metricas =
     PTHREAD_MUTEX_INITIALIZER;
@@ -22,6 +39,17 @@ typedef struct {
     int numero_hilos;
     int error;
 } DatosLector;
+
+typedef struct {
+    MemoriaTrabajador *memoria;
+    struct timespec inicio;
+    int error;
+    } DatosPublicador;
+
+static void manejar_senal_trabajador(int senal) {
+    (void)senal;
+    detener_trabajador = 1;
+}
 
 /* Hilo productor */
 void *hilo_lector(void *argumento) {
@@ -33,8 +61,10 @@ void *hilo_lector(void *argumento) {
     size_t capacidad = 0;
     ssize_t longitud;
 
-    while ((longitud = getline(
-        &linea, &capacidad, datos->archivo)) != -1) {
+    while (!detener_trabajador &&
+       (longitud = getline(
+           &linea, &capacidad,
+           datos->archivo)) != -1) {
 
         elemento.poison = 0;
 
@@ -47,9 +77,10 @@ void *hilo_lector(void *argumento) {
         insertar_buffer(&buffer, &elemento);
     }
 
-    if (ferror(datos->archivo) || !feof(datos->archivo)) {
-        datos->error = 1;
-    }
+    if (!detener_trabajador &&
+    (ferror(datos->archivo) || !feof(datos->archivo))) {
+    datos->error = 1;
+}
 
     free(linea);
 
@@ -96,6 +127,79 @@ void *hilo_parseador(void *argumento) {
     return NULL;
 }
 
+void *hilo_publicador(void *argumento) {
+    DatosPublicador *datos = argumento;
+
+    Metricas copia;
+    struct timespec ahora;
+
+    while (1) {
+        int terminado = atomic_load(
+            &finalizar_publicador
+        );
+
+        pthread_mutex_lock(&mutex_metricas);
+        copia = metricas;
+        pthread_mutex_unlock(&mutex_metricas);
+
+        clock_gettime(CLOCK_MONOTONIC, &ahora);
+
+        double segundos =
+            (ahora.tv_sec - datos->inicio.tv_sec) +
+            (ahora.tv_nsec - datos->inicio.tv_nsec)
+            / 1000000000.0;
+
+        if (publicar_metricas(
+            datos->memoria,
+            &copia,
+            segundos,
+            terminado
+        ) == -1) {
+            datos->error = 1;
+            break;
+        }
+
+        if (terminado) {
+            break;
+        }
+
+        struct timespec limite;
+
+        clock_gettime(CLOCK_REALTIME, &limite);
+
+        limite.tv_nsec += 500000000L;
+
+        if (limite.tv_nsec >= 1000000000L) {
+            limite.tv_sec++;
+            limite.tv_nsec -= 1000000000L;
+        }
+
+        pthread_mutex_lock(&mutex_publicador);
+
+        while (!atomic_load(&finalizar_publicador)) {
+            int resultado = pthread_cond_timedwait(
+                &condicion_publicador,
+                &mutex_publicador,
+                &limite
+            );
+
+            if (resultado == ETIMEDOUT) {
+                break;
+            }
+
+            if (resultado != 0) {
+                datos->error = 1;
+                pthread_mutex_unlock(&mutex_publicador);
+                return NULL;
+            }
+        }
+
+        pthread_mutex_unlock(&mutex_publicador);
+    }
+
+    return NULL;
+}
+
 /* Comparacion de IP por cantidad. */
 int comparar_ips(const void *a, const void *b) {
     const MetricaIP *ip1 = a;
@@ -135,88 +239,46 @@ int comparar_tiempos(const void *a, const void *b) {
     return strcmp(url1->valor, url2->valor);
 }
 
-void mostrar_resultados(double segundos, int hilos) {
-
-    printf("\n========== RESULTADOS DE LOGPULSE ==========\n");
-
-    printf("\n--- RESUMEN GENERAL ---\n");
-
-    printf("Modo: lote\n");
-    printf("Hilos parseadores: %d\n", hilos);
-
-    printf("Registros validos: %ld\n",
-        metricas.total_registros);
-
-    printf("Registros invalidos: %ld\n",
-        metricas.registros_invalidos);
-
-    printf("Total de solicitudes: %ld\n",
-        metricas.total_registros);
-
-    printf("Tiempo de procesamiento: %.3f segundos\n",
-        segundos);
-
-    if (segundos > 0) {
-        printf("Solicitudes por segundo: %.2f\n",
-            metricas.total_registros / segundos);
-    }
-
-    printf("\n--- CODIGOS HTTP ---\n");
-
-    printf("2xx: %ld\n", metricas.codigo_2xx);
-    printf("3xx: %ld\n", metricas.codigo_3xx);
-    printf("4xx: %ld\n", metricas.codigo_4xx);
-    printf("5xx: %ld\n", metricas.codigo_5xx);
-
-    printf("\n--- TRANSFERENCIA DE DATOS ---\n");
-
-    printf("Bytes transferidos: %ld\n",
-        metricas.bytes_totales);
-
-    if (metricas.registros_con_tiempo > 0) {
-        printf("Tiempo promedio general: %.3f segundos\n",
-            metricas.tiempo_total /
-            metricas.registros_con_tiempo);
-    }
+void mostrar_resultados(const Metricas *resumen) {
 
     MetricaIP ips[MAX_ELEMENTOS];
     MetricaURL urls[MAX_ELEMENTOS];
     MetricaURL urls_lentas[MAX_ELEMENTOS];
 
-    memcpy(ips, metricas.ips,
-        metricas.cantidad_ips * sizeof(MetricaIP));
+    memcpy(ips, resumen->ips,
+        resumen->cantidad_ips * sizeof(MetricaIP));
 
-    memcpy(urls, metricas.urls,
-        metricas.cantidad_urls * sizeof(MetricaURL));
+    memcpy(urls, resumen->urls,
+        resumen->cantidad_urls * sizeof(MetricaURL));
 
     int cantidad_lentas = 0;
 
-    for (int i = 0; i < metricas.cantidad_urls; i++) {
-        if (metricas.urls[i].registros_con_tiempo > 0) {
-            urls_lentas[cantidad_lentas] = metricas.urls[i];
+    for (int i = 0; i < resumen->cantidad_urls; i++) {
+        if (resumen->urls[i].registros_con_tiempo > 0) {
+            urls_lentas[cantidad_lentas] = resumen->urls[i];
             cantidad_lentas++;
         }
     }
 
-    qsort(ips, metricas.cantidad_ips,
+    qsort(ips, resumen->cantidad_ips,
         sizeof(MetricaIP), comparar_ips);
 
     printf("\n--- TOP 10 IP CON MAS SOLICITUDES ---\n");
 
     for (int i = 0;
-         i < metricas.cantidad_ips && i < TOP_N; i++) {
+         i < resumen->cantidad_ips && i < TOP_N; i++) {
 
         printf("%d. %s - %ld solicitudes\n",
             i + 1, ips[i].valor, ips[i].cantidad);
     }
 
-    qsort(urls, metricas.cantidad_urls,
+    qsort(urls, resumen->cantidad_urls,
         sizeof(MetricaURL), comparar_urls);
 
     printf("\n--- TOP 10 URL MAS SOLICITADAS ---\n");
 
     for (int i = 0;
-         i < metricas.cantidad_urls && i < TOP_N; i++) {
+         i < resumen->cantidad_urls && i < TOP_N; i++) {
 
         printf("%d. %s - %ld solicitudes\n",
             i + 1, urls[i].valor, urls[i].cantidad);
@@ -238,54 +300,39 @@ void mostrar_resultados(double segundos, int hilos) {
             i + 1, urls_lentas[i].valor, promedio);
     }
 
-    printf("\nTodos los hilos finalizaron correctamente.\n");
     printf("============================================\n");
 }
+    
 
-int main(int argc, char *argv[]) {
+int ejecutar_trabajador(
+    const char *nombre_archivo,
+    int numero_hilos,
+    MemoriaTrabajador *memoria
+) {
+    detener_trabajador = 0;
+    atomic_store(&finalizar_publicador, 0);
 
-    char *nombre_archivo = NULL;
-    int numero_hilos = 4;
+    struct sigaction accion = {0};
 
-    for (int i = 1; i < argc; i++) {
+    accion.sa_handler = manejar_senal_trabajador;
+    sigemptyset(&accion.sa_mask);
 
-        if (strcmp(argv[i], "-t") == 0 && i + 1 < argc) {
-            char *fin;
-            long valor = strtol(argv[++i], &fin, 10);
-
-            if (*fin != '\0' || valor < 1 || valor > 16) {
-                fprintf(stderr, "Cantidad de hilos invalida.\n");
-                return 1;
-            }
-
-            numero_hilos = (int)valor;
-
-        } else if (strcmp(argv[i], "-m") == 0 &&
-                   i + 1 < argc) {
-
-            if (strcmp(argv[++i], "lote") != 0) {
-                fprintf(stderr, "Solo se admite modo lote.\n");
-                return 1;
-            }
-
-        } else if (argv[i][0] != '-' &&
-                   nombre_archivo == NULL) {
-
-            nombre_archivo = argv[i];
-
-        } else {
-            fprintf(stderr, "Argumento incorrecto.\n");
-            return 1;
-        }
-    }
-
-    if (nombre_archivo == NULL) {
-        printf("Uso: %s [-m lote] [-t N] archivo.log\n",
-            argv[0]);
-
+    if (sigaction(SIGINT, &accion, NULL) == -1 ||
+        sigaction(SIGTERM, &accion, NULL) == -1) {
+        perror("Error configurando senales");
         return 1;
     }
+    sigset_t senales;
 
+sigemptyset(&senales);
+sigaddset(&senales, SIGINT);
+sigaddset(&senales, SIGTERM);
+sigaddset(&senales, SIGCHLD);
+
+if (sigprocmask(SIG_UNBLOCK, &senales, NULL) == -1) {
+    perror("Error desbloqueando senales");
+    return 1;
+}
     FILE *archivo = fopen(nombre_archivo, "r");
 
     if (archivo == NULL) {
@@ -297,6 +344,7 @@ int main(int argc, char *argv[]) {
     inicializar_buffer(&buffer);
 
     pthread_t lector;
+    pthread_t publicador;
     pthread_t parseadores[16];
 
     DatosLector datos = {
@@ -305,21 +353,47 @@ int main(int argc, char *argv[]) {
         .error = 0
     };
 
-    struct timespec inicio, fin;
+    struct timespec inicio;
 
     clock_gettime(CLOCK_MONOTONIC, &inicio);
+
+    DatosPublicador datos_publicador = {
+        .memoria = memoria,
+        .inicio = inicio,
+        .error = 0
+    };
+
+    int publicador_creado = 0;
+
+    if (pthread_create(
+        &publicador,
+        NULL,
+        hilo_publicador,
+        &datos_publicador
+    ) == 0) {
+        publicador_creado = 1;
+    } else {
+        fprintf(stderr,
+            "Error creando hilo publicador.\n");
+
+        fclose(archivo);
+        destruir_buffer(&buffer);
+        pthread_mutex_destroy(&mutex_metricas);
+
+        return 1;
+    }
 
     int creados = 0;
 
     for (int i = 0; i < numero_hilos; i++) {
-
         if (pthread_create(
             &parseadores[i],
             NULL,
             hilo_parseador,
-            NULL) != 0) {
-
-            fprintf(stderr, "Error creando parseador.\n");
+            NULL
+        ) != 0) {
+            fprintf(stderr,
+                "Error creando parseador.\n");
             break;
         }
 
@@ -329,25 +403,24 @@ int main(int argc, char *argv[]) {
     int lector_creado = 0;
 
     if (creados == numero_hilos) {
-
         if (pthread_create(
             &lector,
             NULL,
             hilo_lector,
-            &datos) == 0) {
-
+            &datos
+        ) == 0) {
             lector_creado = 1;
-            pthread_join(lector, NULL);
 
+            pthread_join(lector, NULL);
         } else {
-            fprintf(stderr, "Error creando hilo lector.\n");
+            fprintf(stderr,
+                "Error creando hilo lector.\n");
         }
     }
 
-    /* Finalizacion si no fue posible crear el lector. */
     if (!lector_creado) {
-
         ElementoBuffer poison = {0};
+
         poison.poison = 1;
 
         for (int i = 0; i < creados; i++) {
@@ -359,23 +432,39 @@ int main(int argc, char *argv[]) {
         pthread_join(parseadores[i], NULL);
     }
 
-    clock_gettime(CLOCK_MONOTONIC, &fin);
+pthread_mutex_lock(&mutex_publicador);
+
+atomic_store(&finalizar_publicador, 1);
+
+pthread_cond_signal(&condicion_publicador);
+
+pthread_mutex_unlock(&mutex_publicador);
+
+    if (publicador_creado) {
+        pthread_join(publicador, NULL);
+    }
+
 
     fclose(archivo);
 
     destruir_buffer(&buffer);
     pthread_mutex_destroy(&mutex_metricas);
 
-    if (!lector_creado || datos.error) {
-        fprintf(stderr, "Error durante el procesamiento.\n");
+    pthread_cond_destroy(&condicion_publicador);
+    pthread_mutex_destroy(&mutex_publicador);
+
+    if (!lector_creado ||
+        datos.error ||
+        datos_publicador.error) {
+
+        fprintf(stderr,
+            "Error durante el procesamiento.\n");
+
         return 1;
     }
 
-    double segundos =
-        (fin.tv_sec - inicio.tv_sec) +
-        (fin.tv_nsec - inicio.tv_nsec) / 1000000000.0;
 
-    mostrar_resultados(segundos, numero_hilos);
+    
 
     return 0;
 }
