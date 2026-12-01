@@ -208,6 +208,13 @@ int main(int argc, char *argv[]) {
         generar_registro(archivo);
         generados++;
 
+        /* En modo continuo cada registro debe verse de inmediato en el archivo
+         * (si no, stdio los acumula en bloques y logpulse -m vivo los recibe
+         * tarde y por rafagas). */
+        if (tasa > 0) {
+            fflush(archivo);
+        }
+
         /* Comprueba si llegó el momento de rotar el archivo. */
         if (rotar && time(NULL) >= proxima_rotacion) {
             if (rotar_archivo(&archivo, ruta) != 0) {

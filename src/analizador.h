@@ -6,7 +6,8 @@
 int ejecutar_trabajador(
     const char *nombre_archivo,
     int numero_hilos,
-    MemoriaTrabajador *memoria
+    MemoriaTrabajador *memoria,
+    int modo_vivo
 );
 
 void mostrar_resultados(const Metricas *resumen);
