@@ -10,6 +10,7 @@
 #include "parser.h"
 #include "metricas.h"
 #include "buffer.h"
+#include "lector.h"
 
 #include <unistd.h>
 #include <signal.h>
@@ -22,7 +23,9 @@
 static BufferCircular buffer;
 static Metricas metricas;
 
-static volatile sig_atomic_t detener_trabajador = 0;
+/* Atomica (no solo volatile): la escribe el manejador de senales y la lee el
+ * hilo lector. Un atomic_int es lock-free y seguro dentro de un manejador. */
+static atomic_int detener_trabajador = 0;
 static atomic_int finalizar_publicador = 0;
 
 static pthread_mutex_t mutex_publicador =
@@ -35,7 +38,7 @@ static pthread_mutex_t mutex_metricas =
     PTHREAD_MUTEX_INITIALIZER;
 
 typedef struct {
-    FILE *archivo;
+    LectorArchivo *lector;
     int numero_hilos;
     int error;
 } DatosLector;
@@ -48,7 +51,15 @@ typedef struct {
 
 static void manejar_senal_trabajador(int senal) {
     (void)senal;
+    int errno_guardado = errno; /* un manejador debe preservar errno */
+
     detener_trabajador = 1;
+
+    /* En modo vivo el lector duerme en poll(): la senal puede llegar a otro
+     * hilo y no lo interrumpiria, asi que se le avisa por una tuberia. */
+    lector_despertar();
+
+    errno = errno_guardado;
 }
 
 /* Hilo productor */
@@ -57,32 +68,30 @@ void *hilo_lector(void *argumento) {
 
     ElementoBuffer elemento = {0};
 
-    char *linea = NULL;
-    size_t capacidad = 0;
-    ssize_t longitud;
+    const char *linea = NULL;
+    size_t longitud = 0;
+    int estado = 0;
 
+    /* El lector (mmap o read) entrega cada linea con su '\n', como getline. */
     while (!detener_trabajador &&
-       (longitud = getline(
-           &linea, &capacidad,
-           datos->archivo)) != -1) {
+           (estado = lector_siguiente(
+                datos->lector, &linea, &longitud)) == 1) {
 
         elemento.poison = 0;
 
         if (longitud >= MAX_LINEA) {
             elemento.linea[0] = '\0';
         } else {
-            memcpy(elemento.linea, linea, longitud + 1);
+            memcpy(elemento.linea, linea, longitud);
+            elemento.linea[longitud] = '\0';
         }
 
         insertar_buffer(&buffer, &elemento);
     }
 
-    if (!detener_trabajador &&
-    (ferror(datos->archivo) || !feof(datos->archivo))) {
-    datos->error = 1;
-}
-
-    free(linea);
+    if (!detener_trabajador && estado < 0) {
+        datos->error = 1;
+    }
 
     /* Una poison pill por cada consumidor. */
     elemento.poison = 1;
@@ -307,7 +316,8 @@ void mostrar_resultados(const Metricas *resumen) {
 int ejecutar_trabajador(
     const char *nombre_archivo,
     int numero_hilos,
-    MemoriaTrabajador *memoria
+    MemoriaTrabajador *memoria,
+    int modo_vivo
 ) {
     detener_trabajador = 0;
     atomic_store(&finalizar_publicador, 0);
@@ -333,9 +343,26 @@ if (sigprocmask(SIG_UNBLOCK, &senales, NULL) == -1) {
     perror("Error desbloqueando senales");
     return 1;
 }
-    FILE *archivo = fopen(nombre_archivo, "r");
+    /* Modo lote: mmap() del archivo completo (modo vivo: ver abajo). Para comparar contra read()
+     * se puede ejecutar con LOGPULSE_IO=read. */
+    ModoLectura modo_lectura = LECTOR_MMAP;
+    const char *modo_texto = modo_vivo ? NULL : getenv("LOGPULSE_IO");
 
-    if (archivo == NULL) {
+    if (modo_vivo) {
+        /* Modo vivo: inotify + read() sobre el archivo que otro proceso escribe. */
+        modo_lectura = LECTOR_VIVO;
+    }
+
+    if (modo_texto != NULL &&
+        lector_modo_desde_texto(modo_texto, &modo_lectura) != 0) {
+        fprintf(stderr, "LOGPULSE_IO desconocido: %s (se usa mmap)\n",
+                modo_texto);
+        modo_lectura = LECTOR_MMAP;
+    }
+
+    LectorArchivo *fuente = lector_abrir(nombre_archivo, modo_lectura);
+
+    if (fuente == NULL) {
         perror("Error al abrir archivo");
         return 1;
     }
@@ -348,7 +375,7 @@ if (sigprocmask(SIG_UNBLOCK, &senales, NULL) == -1) {
     pthread_t parseadores[16];
 
     DatosLector datos = {
-        .archivo = archivo,
+        .lector = fuente,
         .numero_hilos = numero_hilos,
         .error = 0
     };
@@ -376,7 +403,7 @@ if (sigprocmask(SIG_UNBLOCK, &senales, NULL) == -1) {
         fprintf(stderr,
             "Error creando hilo publicador.\n");
 
-        fclose(archivo);
+        lector_cerrar(fuente);
         destruir_buffer(&buffer);
         pthread_mutex_destroy(&mutex_metricas);
 
@@ -445,7 +472,7 @@ pthread_mutex_unlock(&mutex_publicador);
     }
 
 
-    fclose(archivo);
+    lector_cerrar(fuente);
 
     destruir_buffer(&buffer);
     pthread_mutex_destroy(&mutex_metricas);

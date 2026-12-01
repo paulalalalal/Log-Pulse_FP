@@ -7,11 +7,15 @@
 #include <signal.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdarg.h>
 #include <time.h>
 #include <sys/wait.h>
 
 #include "ipc.h"
 #include "analizador.h"
+#include "exportar.h"
+#include "memoria.h"
+#include "panel.h"
 
 #include <sys/select.h>
 
@@ -22,7 +26,30 @@ typedef struct {
     pid_t pid;
     const char *archivo;
     int activo;
+    int terminacion;   /* 0 aun vivo, 1 normal, 2 error de salida, 3 por senal */
+    int detalle;       /* codigo de salida o numero de senal */
+    long registros;    /* ultimas lineas procesadas conocidas */
 } Trabajador;
+
+/* 1 si se muestra el panel ncurses; 0 si se imprime texto plano. */
+static int usar_panel = 0;
+
+/* Informa un evento: en el panel va al registro de eventos; en modo texto,
+ * a la salida estandar (un printf rompería la pantalla de ncurses). */
+static void evento(const char *formato, ...) {
+    va_list args;
+    va_start(args, formato);
+
+    if (usar_panel) {
+        char texto[160];
+        vsnprintf(texto, sizeof texto, formato, args);
+        panel_evento(texto);
+    } else {
+        vprintf(formato, args);
+    }
+
+    va_end(args);
+}
 
 /* Manejo de señales del coordinador. */
 static void manejar_senal(int senal) {
@@ -89,7 +116,7 @@ MensajeEstado mensaje;
                 break;
         }
 
-        printf(
+        evento(
             "[Coordinador] Trabajador %d, PID %d: %s\n",
             mensaje.trabajador + 1,
             mensaje.pid,
@@ -98,21 +125,25 @@ MensajeEstado mensaje;
     }
 }
 
-/* Consulta las métricas sin bloquear al coordinador. */
-static void mostrar_metricas(
+/*
+ * Consulta las métricas de todos los trabajadores sin bloquear al coordinador
+ * y las combina en 'global'. Si un semáforo está ocupado, usa la última copia
+ * buena. Con imprimir = 1 muestra el detalle por trabajador (modo texto).
+ */
+static void actualizar_metricas_globales(
     MemoriaCompartida *memoria,
     Trabajador trabajadores[],
-    int cantidad
+    int cantidad,
+    Metricas *global,
+    double *segundos_salida,
+    int imprimir
 ) {
     static Metricas ultimas[MAX_TRABAJADORES];
     static double tiempos[MAX_TRABAJADORES];
 
-    Metricas global;
-    inicializar_metricas(&global);
+    inicializar_metricas(global);
 
     double segundos = 0.0;
-
-    printf("\n--- METRICAS COMPARTIDAS ---\n");
 
     for (int i = 0; i < cantidad; i++) {
 
@@ -126,26 +157,48 @@ static void mostrar_metricas(
 
             sem_post(&datos->semaforo);
 
-        } else {
+        } else if (imprimir) {
             printf(
                 "Trabajador %d: usando ultimas metricas\n",
                 i + 1
             );
         }
 
-        combinar_metricas(&global, &ultimas[i]);
+        combinar_metricas(global, &ultimas[i]);
 
         if (tiempos[i] > segundos) {
             segundos = tiempos[i];
         }
 
-        printf(
-            "PID %d | %s | Registros: %ld\n",
-            trabajadores[i].pid,
-            trabajadores[i].archivo,
-            ultimas[i].total_registros
-        );
+        trabajadores[i].registros = ultimas[i].total_registros;
+
+        if (imprimir) {
+            printf(
+                "PID %d | %s | Registros: %ld\n",
+                trabajadores[i].pid,
+                trabajadores[i].archivo,
+                ultimas[i].total_registros
+            );
+        }
     }
+
+    *segundos_salida = segundos;
+}
+
+/* Consulta las métricas y las imprime en texto plano. */
+static void mostrar_metricas(
+    MemoriaCompartida *memoria,
+    Trabajador trabajadores[],
+    int cantidad
+) {
+    Metricas global;
+    double segundos = 0.0;
+
+    printf("\n--- METRICAS COMPARTIDAS ---\n");
+
+    actualizar_metricas_globales(
+        memoria, trabajadores, cantidad, &global, &segundos, 1
+    );
 
     printf("Total disponible: %ld\n",
         global.total_registros);
@@ -187,6 +240,8 @@ int main(int argc, char *argv[]) {
 
     int cantidad = 0;
     int numero_hilos = 4;
+    int modo_vivo = 0;
+    int forzar_texto = 0;
 
     /* Lectura de argumentos. */
     for (int i = 1; i < argc; i++) {
@@ -210,12 +265,22 @@ int main(int argc, char *argv[]) {
         } else if (strcmp(argv[i], "-m") == 0 &&
                    i + 1 < argc) {
 
-            if (strcmp(argv[++i], "lote") != 0) {
+            const char *modo = argv[++i];
+
+            if (strcmp(modo, "lote") == 0) {
+                modo_vivo = 0;
+            } else if (strcmp(modo, "vivo") == 0) {
+                modo_vivo = 1;
+            } else {
                 fprintf(stderr,
-                    "Solo se admite modo lote.\n");
+                    "Modo invalido: use lote o vivo.\n");
 
                 return 1;
             }
+
+        } else if (strcmp(argv[i], "--sin-panel") == 0) {
+
+            forzar_texto = 1;
 
         } else if (argv[i][0] != '-' &&
                    cantidad < MAX_TRABAJADORES) {
@@ -230,7 +295,7 @@ int main(int argc, char *argv[]) {
 
     if (cantidad == 0) {
         printf(
-            "Uso: %s [-m lote] [-t N] archivo1.log "
+            "Uso: %s [-m lote|vivo] [-t N] [--sin-panel] archivo1.log "
             "[archivo2.log ...]\n",
             argv[0]
         );
@@ -251,6 +316,7 @@ sigemptyset(&bloqueadas);
 sigaddset(&bloqueadas, SIGINT);
 sigaddset(&bloqueadas, SIGTERM);
 sigaddset(&bloqueadas, SIGCHLD);
+sigaddset(&bloqueadas, SIGWINCH);
 
 if (sigprocmask(
     SIG_BLOCK,
@@ -318,6 +384,7 @@ if (sigprocmask(
     printf("Memoria compartida: %s\n", nombre_memoria);
     printf("Archivos: %d\n", cantidad);
     printf("Hilos por trabajador: %d\n", numero_hilos);
+    printf("Modo: %s\n", modo_vivo ? "vivo" : "lote");
 
     fflush(stdout);
 
@@ -349,7 +416,8 @@ if (sigprocmask(
             int resultado = ejecutar_trabajador(
                 archivos[i],
                 numero_hilos,
-                &memoria->trabajadores[i]
+                &memoria->trabajadores[i],
+                modo_vivo
             );
 
             enviar_estado(
@@ -378,8 +446,24 @@ if (sigprocmask(
 
     close(tuberia[1]);
 
+    /* Panel ncurses: solo si hay una terminal; se inicia DESPUES de instalar
+     * los manejadores de señales y de crear los hijos. */
+    if (!forzar_texto && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)) {
+        usar_panel = panel_iniciar() == 0;
+    }
+
     int cierre_enviado = 0;
     int tuberia_abierta = 1;
+    int pausado = 0;
+    int solicitud_salida = 0;      /* el usuario presionó q */
+    int forzar_dibujo = 1;
+
+    static Metricas global_panel;
+    double segundos_panel = 0.0;
+    double rps_actual = 0.0;
+    long total_anterior = 0;
+    struct timespec t_anterior;
+    clock_gettime(CLOCK_MONOTONIC, &t_anterior);
 
     struct timespec ahora;
     struct timespec ultima_publicacion;
@@ -388,19 +472,25 @@ if (sigprocmask(
 clock_gettime(CLOCK_MONOTONIC, &ultima_publicacion);
 
     /* Supervisión de los procesos hijos. */
-    while (activos > 0) {
+    /* Con panel, el coordinador sigue vivo aunque terminen los trabajadores
+     * (modo lote) hasta que el usuario salga con q o con una señal. */
+    while (activos > 0 || (usar_panel && !detener)) {
     if (tuberia_abierta) {
         tuberia_abierta = recibir_estados(tuberia[0]);
     }
 
         if (detener && !cierre_enviado) {
-            printf("\nSolicitando cierre ordenado...\n");
+            evento("\nSolicitando cierre ordenado...\n");
 
             for (int i = 0; i < creados; i++) {
                 if (trabajadores[i].activo) {
+                    /* Un trabajador pausado (SIGSTOP) no atiende SIGTERM
+                     * hasta que se le reanude. */
+                    kill(trabajadores[i].pid, SIGCONT);
                     kill(trabajadores[i].pid, SIGTERM);
                 }
             }
+            pausado = 0;
 
 cierre_enviado = 1;
 clock_gettime(CLOCK_MONOTONIC, &inicio_cierre);
@@ -445,7 +535,10 @@ if (cierre_enviado == 1 && tiempo_cierre >= 5.0) {
                     activos--;
 
                     if (WIFSIGNALED(estado)) {
-                        printf(
+                        trabajadores[i].terminacion = 3;
+                        trabajadores[i].detalle = WTERMSIG(estado);
+
+                        evento(
                             "\nTrabajador %d termino "
                             "por senal %d\n",
                             terminado,
@@ -457,7 +550,11 @@ if (cierre_enviado == 1 && tiempo_cierre >= 5.0) {
                     } else if (WIFEXITED(estado)) {
                         int codigo = WEXITSTATUS(estado);
 
-                        printf(
+                        trabajadores[i].terminacion =
+                            codigo == 0 ? 1 : 2;
+                        trabajadores[i].detalle = codigo;
+
+                        evento(
                             "Trabajador %d termino "
                             "con codigo %d\n",
                             terminado,
@@ -485,33 +582,118 @@ double transcurrido =
     (ahora.tv_nsec - ultima_publicacion.tv_nsec)
     / 1000000000.0;
 
-if (transcurrido >= 1.0) {
-    mostrar_metricas(
-        memoria,
-        trabajadores,
-        creados
-    );
+/* El panel se refresca dos veces por segundo; el texto, una. */
+double intervalo = usar_panel ? 0.5 : 1.0;
+
+if (forzar_dibujo || transcurrido >= intervalo) {
+    if (usar_panel) {
+        actualizar_metricas_globales(
+            memoria, trabajadores, creados,
+            &global_panel, &segundos_panel, 0
+        );
+
+        /* Peticiones por segundo en ventanas de al menos 1 s. */
+        double dt = (ahora.tv_sec - t_anterior.tv_sec) +
+            (ahora.tv_nsec - t_anterior.tv_nsec) / 1000000000.0;
+        if (dt >= 1.0) {
+            rps_actual =
+                (double)(global_panel.total_registros - total_anterior) / dt;
+            total_anterior = global_panel.total_registros;
+            t_anterior = ahora;
+        }
+
+        PanelTrabajador filas[MAX_TRABAJADORES];
+
+        for (int i = 0; i < creados; i++) {
+            MemoriaResidente rss = {0};
+
+            filas[i].pid = trabajadores[i].pid;
+            filas[i].archivo = trabajadores[i].archivo;
+            filas[i].detalle = trabajadores[i].detalle;
+            filas[i].registros = trabajadores[i].registros;
+            filas[i].vmrss_kb = 0;
+
+            if (trabajadores[i].activo) {
+                filas[i].estado = pausado ? PANEL_TRAB_PAUSADO
+                                          : PANEL_TRAB_ACTIVO;
+                if (memoria_residente(trabajadores[i].pid, &rss) == 0) {
+                    filas[i].vmrss_kb = rss.vmrss_kb;
+                }
+            } else if (trabajadores[i].terminacion == 3) {
+                filas[i].estado = PANEL_TRAB_CAIDO;
+            } else if (trabajadores[i].terminacion == 2) {
+                filas[i].estado = PANEL_TRAB_ERROR;
+            } else {
+                filas[i].estado = PANEL_TRAB_FINALIZADO;
+            }
+        }
+
+        MemoriaResidente rss_coordinador = {0};
+        memoria_residente(0, &rss_coordinador);
+
+        DatosPanel datos = {
+            .metricas = &global_panel,
+            .segundos = segundos_panel,
+            .rps_actual = rps_actual,
+            .rps_promedio = segundos_panel > 0.0
+                ? (double)global_panel.total_registros / segundos_panel
+                : 0.0,
+            .modo_vivo = modo_vivo,
+            .pausado = pausado,
+            .finalizado = activos == 0,
+            .pid_coordinador = getpid(),
+            .vmrss_coordinador_kb = rss_coordinador.vmrss_kb,
+            .trabajadores = filas,
+            .cantidad_trabajadores = creados
+        };
+
+        panel_dibujar(&datos);
+
+    } else {
+        mostrar_metricas(
+            memoria,
+            trabajadores,
+            creados
+        );
+    }
 
     ultima_publicacion = ahora;
+    transcurrido = 0.0;
+    forzar_dibujo = 0;
 }
 
-if (activos > 0) {
+if (activos > 0 || usar_panel) {
     fd_set lectura;
+    int maximo = -1;
 
     FD_ZERO(&lectura);
 
     if (tuberia_abierta) {
         FD_SET(tuberia[0], &lectura);
+        maximo = tuberia[0];
+    }
+
+    /* Con panel también se espera el teclado, sin espera activa. */
+    if (usar_panel) {
+        FD_SET(STDIN_FILENO, &lectura);
+        if (STDIN_FILENO > maximo) {
+            maximo = STDIN_FILENO;
+        }
+    }
+
+    double restante = usar_panel ? intervalo - transcurrido : 1.0;
+    if (restante < 0.01) {
+        restante = 0.01;
     }
 
     struct timespec espera = {
-        .tv_sec = 1,
-        .tv_nsec = 0
+        .tv_sec = (time_t)restante,
+        .tv_nsec = (long)((restante - (time_t)restante) * 1e9)
     };
 
     int resultado = pselect(
-        tuberia_abierta ? tuberia[0] + 1 : 0,
-        tuberia_abierta ? &lectura : NULL,
+        maximo + 1,
+        maximo >= 0 ? &lectura : NULL,
         NULL,
         NULL,
         &espera,
@@ -523,10 +705,70 @@ if (activos > 0) {
         detener = 1;
         hubo_error = 1;
     }
+
+    /* Teclado no bloqueante (también tras SIGWINCH, que interrumpe pselect). */
+    PanelTecla tecla;
+
+    while (usar_panel &&
+           (tecla = panel_leer_tecla()) != PANEL_TECLA_NINGUNA) {
+
+        forzar_dibujo = 1;
+
+        if (tecla == PANEL_TECLA_SALIR) {
+            solicitud_salida = 1;
+            detener = 1;
+
+        } else if (tecla == PANEL_TECLA_PAUSA) {
+            if (activos == 0 || cierre_enviado) {
+                panel_mensaje("No hay trabajadores activos para pausar");
+            } else {
+                pausado = !pausado;
+
+                for (int i = 0; i < creados; i++) {
+                    if (trabajadores[i].activo) {
+                        kill(trabajadores[i].pid,
+                             pausado ? SIGSTOP : SIGCONT);
+                    }
+                }
+
+                panel_mensaje(pausado
+                    ? "Procesamiento PAUSADO (p para reanudar)"
+                    : "Procesamiento reanudado");
+            }
+
+        } else if (tecla == PANEL_TECLA_EXPORTAR) {
+            char nombre[64];
+            char texto[160];
+
+            actualizar_metricas_globales(
+                memoria, trabajadores, creados,
+                &global_panel, &segundos_panel, 0
+            );
+
+            exportar_nombre_por_defecto(nombre, sizeof nombre);
+
+            if (exportar_csv(&global_panel, segundos_panel, nombre) == 0) {
+                snprintf(texto, sizeof texto,
+                         "CSV exportado: %s", nombre);
+            } else {
+                snprintf(texto, sizeof texto,
+                         "Error exportando CSV: %s", strerror(errno));
+            }
+
+            panel_mensaje(texto);
+        }
+    }
 }
 }
 
     recibir_estados(tuberia[0]);
+
+    /* Se restaura la terminal ANTES de imprimir: el resumen final en texto
+     * queda en el historial de la consola. */
+    if (usar_panel) {
+        panel_cerrar();
+        usar_panel = 0;
+    }
 
     mostrar_metricas(
         memoria,
@@ -545,7 +787,7 @@ if (activos > 0) {
     printf("\nRecursos compartidos liberados.\n");
     printf("Coordinador finalizado.\n");
 
-    if (detener) {
+    if (detener && !solicitud_salida) {
         return 1;
     }
 
