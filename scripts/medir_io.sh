@@ -6,6 +6,10 @@
 # Salida: resultados_io.csv (todas las mediciones) y una tabla de medianas.
 set -euo pipefail
 
+# Formato numerico neutro: en sistemas en espanol el separador decimal es la coma
+# y printf/awk rechazarian numeros como 302760.44.
+export LC_ALL=C
+
 ARCHIVO="${1:-logs/prueba.log}"
 REPS="${2:-5}"
 BIN="bin/bench_io"
