@@ -111,3 +111,76 @@ void actualizar_metricas(
     actualizar_url(metricas, registro);
 }
 
+/* Combina las métricas de diferentes trabajadores. */
+void combinar_metricas(
+    Metricas *destino,
+    const Metricas *origen
+) {
+    destino->total_registros += origen->total_registros;
+    destino->registros_invalidos += origen->registros_invalidos;
+
+    destino->codigo_2xx += origen->codigo_2xx;
+    destino->codigo_3xx += origen->codigo_3xx;
+    destino->codigo_4xx += origen->codigo_4xx;
+    destino->codigo_5xx += origen->codigo_5xx;
+
+    destino->bytes_totales += origen->bytes_totales;
+
+    destino->tiempo_total += origen->tiempo_total;
+    destino->registros_con_tiempo +=
+        origen->registros_con_tiempo;
+
+    /* Combinar direcciones IP. */
+    for (int i = 0; i < origen->cantidad_ips; i++) {
+        int j;
+
+        for (j = 0; j < destino->cantidad_ips; j++) {
+            if (strcmp(
+                destino->ips[j].valor,
+                origen->ips[i].valor
+            ) == 0) {
+                destino->ips[j].cantidad +=
+                    origen->ips[i].cantidad;
+
+                break;
+            }
+        }
+
+        if (j == destino->cantidad_ips &&
+            destino->cantidad_ips < MAX_ELEMENTOS) {
+
+            destino->ips[j] = origen->ips[i];
+            destino->cantidad_ips++;
+        }
+    }
+
+    /* Combinar estadísticas de las URL. */
+    for (int i = 0; i < origen->cantidad_urls; i++) {
+        int j;
+
+        for (j = 0; j < destino->cantidad_urls; j++) {
+            if (strcmp(
+                destino->urls[j].valor,
+                origen->urls[i].valor
+            ) == 0) {
+                destino->urls[j].cantidad +=
+                    origen->urls[i].cantidad;
+
+                destino->urls[j].tiempo_total +=
+                    origen->urls[i].tiempo_total;
+
+                destino->urls[j].registros_con_tiempo +=
+                    origen->urls[i].registros_con_tiempo;
+
+                break;
+            }
+        }
+
+        if (j == destino->cantidad_urls &&
+            destino->cantidad_urls < MAX_ELEMENTOS) {
+
+            destino->urls[j] = origen->urls[i];
+            destino->cantidad_urls++;
+        }
+    }
+}

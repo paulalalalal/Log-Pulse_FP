@@ -7,13 +7,13 @@ BIN_DIR = bin
 LOGGEN_SRC = src/loggen.c
 LOGGEN_BIN = $(BIN_DIR)/loggen
 
-ANALIZADOR_SRC = src/analizador.c src/parser.c src/metricas.c src/buffer.c
+ANALIZADOR_SRC = src/coordinador.c src/analizador.c src/parser.c src/metricas.c src/buffer.c src/ipc.c
 ANALIZADOR_BIN = $(BIN_DIR)/analizador
 
 .PHONY: all clean run gen analizar
 
 # Compila los programas.
-all: $(LOGGEN_BIN) $(ANALIZADOR_BIN)
+all: $(LOGGEN_BIN) $(ANALIZADOR_BIN) logpulse
 
 # Compila el generador.
 $(LOGGEN_BIN): $(LOGGEN_SRC)
@@ -21,7 +21,7 @@ $(LOGGEN_BIN): $(LOGGEN_SRC)
 	$(CC) $(CFLAGS) $(LOGGEN_SRC) -o $(LOGGEN_BIN)
 
 # Compila el analizador.
-$(ANALIZADOR_BIN): $(ANALIZADOR_SRC) src/parser.h src/metricas.h src/buffer.h
+$(ANALIZADOR_BIN): $(ANALIZADOR_SRC) src/parser.h src/metricas.h src/buffer.h src/ipc.h src/analizador.h
 	mkdir -p $(BIN_DIR)
 	$(CC) $(CFLAGS) -Isrc $(ANALIZADOR_SRC) -o $(ANALIZADOR_BIN)
 
@@ -40,5 +40,7 @@ analizar: $(ANALIZADOR_BIN)
 
 # Elimina ejecutables y archivos de prueba.
 clean:
-	rm -f $(LOGGEN_BIN) $(ANALIZADOR_BIN) logs/prueba.log logs/access.log*
+	rm -f $(LOGGEN_BIN) $(ANALIZADOR_BIN) logpulse logs/prueba.log logs/access.log*
 
+logpulse: $(ANALIZADOR_BIN)
+	ln -sf $(ANALIZADOR_BIN) logpulse
