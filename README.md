@@ -1,20 +1,6 @@
 Proyecto final SO Log Pulse
-ACTUALMENTE *TURNO 2*
-El repositorio contiene:
-- Makefile con `all`, `clean`, `run` y `gen`.
-- Generador de registros `loggen.c`, con velocidad configurable mediante `-r` y rotación mediante `--rotar`.
-- Parser para el formato combinado Apache/Nginx.
-- Estructuras y funciones de métricas.
-- Analizador independiente para probar los registros.
-
-Pruebas realizadas:
-- Compilación sin advertencias.
-- Generación de exactamente 1.000.000 de líneas.
-- Verificación del formato y del tiempo de respuesta al final de cada registro.
-- Prueba de generación a 10 registros por segundo.
-- Rotación de archivos y finalización con Ctrl+C.
+LogPulse es un analizador concurrente de logs de servidor web (formato combinado de Apache y Nginx), escrito en C11 con la API POSIX para Linux. Un proceso coordinador crea con fork() un proceso trabajador por archivo; cada trabajador usa un hilo lector, N hilos parseadores y un hilo publicador, conectados por un búfer circular acotado con mutex y variables de condición. Los trabajadores publican sus métricas en memoria compartida protegida por un semáforo POSIX y avisan su estado por una tubería. El modo lote lee con mmap(); el modo vivo sigue el archivo con inotify y detecta la rotación por cambio de inodo. El panel ncurses se refresca dos veces por segundo y atiende las teclas q, p y e (exportar CSV), y maneja las señales del sistema. Con un millón de líneas, en una máquina de 16 núcleos, el sistema procesa unas 240 000 líneas por segundo con 4 u 8 hilos y deja de escalar por la sección crítica de las métricas. Con el archivo en caché, mmap() fue 22 % más rápido que read(), pero mantiene 108 MB residentes frente a 1,8 MB. Valgrind y ThreadSanitizer no reportan errores en las pruebas realizadas.
 
 Repositorio: https://github.com/paulalalalal/Log-Pulse_FP
-Documento con ss de los comandos para pdf https://udistritaleduco-my.sharepoint.com/:w:/g/personal/pchurtador_udistrital_edu_co/IQA9N22xMamxQZK1RayLFJEoAa5g3YGtmFGHOEELtatnxiE?e=iESFQj 
-lo pueden editar para ir haciendo el informe final.
+Documento de pruebas en Ubuntu https://udistritaleduco-my.sharepoint.com/:w:/g/personal/pchurtador_udistrital_edu_co/IQA9N22xMamxQZK1RayLFJEoAa5g3YGtmFGHOEELtatnxiE?e=iESFQj 
 
